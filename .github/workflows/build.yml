@@ -58,6 +58,12 @@ jobs:
           distribution: temurin
           java-version: "21"
 
+      # Chaquopy собирает питон-часть системным Python. На раннере это 3.14, а в нём
+      # у pip нет модуля cgi (ModuleNotFoundError) — берём 3.11, как в проекте.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
       - uses: android-actions/setup-android@v3
         with:
           packages: "platforms;android-36 build-tools;36.0.0 ndk;27.2.12479018"
