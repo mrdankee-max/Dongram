@@ -1,0 +1,125 @@
+name: Build DonGram APK (release + dev)
+
+# Положи в репозиторий два файла: этот .github/workflows/build.yml
+# и zip с исходниками (DonGram-github.zip) в корень. Распаковывать ничего не нужно:
+# сборка сама распакует архив. Запускается при загрузке zip или кнопкой Run workflow.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "*.zip"
+      - ".github/workflows/build.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [release, dev]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Unpack the zip
+        run: |
+          ZIP=$(ls repo/*.zip | head -n1)
+          echo "zip: $ZIP"
+          mkdir src
+          unzip -q "$ZIP" -d src
+          # папка, где лежит patch/UPSTREAM (с вложенной папкой или без)
+          UP=$(find src -path '*/patch/UPSTREAM' | head -n1)
+          test -n "$UP" || { echo "в zip нет patch/UPSTREAM"; exit 1; }
+          mv "$(dirname "$(dirname "$UP")")" DonGram
+
+      - name: Telegram sources
+        run: |
+          git clone https://github.com/DrKLO/Telegram Telegram
+          cd Telegram
+          git checkout "$(cat ../DonGram/patch/UPSTREAM)"
+          git submodule update --init --recursive
+
+      - name: Apply patches
+        working-directory: Telegram
+        run: |
+          git apply ../DonGram/patch/donlet.patch
+          if [ "${{ matrix.variant }}" = "dev" ]; then
+            git apply ../DonGram/patch/dev.patch
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-36 build-tools;36.0.0 ndk;27.2.12479018"
+
+      - name: Rebuild libprisma
+        working-directory: Telegram/TMessagesProj/jni/prebuild
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+        run: ABIS=arm64-v8a bash build_prisma.sh
+
+      - name: Keys and signing
+        working-directory: Telegram
+        env:
+          APP_ID: ${{ secrets.DON_APP_ID }}
+          APP_HASH: ${{ secrets.DON_APP_HASH }}
+          STORE_B64: ${{ secrets.DON_STORE_FILE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.DON_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.DON_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.DON_KEY_PASSWORD }}
+        run: |
+          {
+            echo "DON_APP_ID=$APP_ID"
+            echo "DON_APP_HASH=$APP_HASH"
+            if [ -n "$STORE_B64" ]; then
+              echo "$STORE_B64" | base64 -d > "$PWD/don.keystore"
+              echo "DON_STORE_FILE=$PWD/don.keystore"
+              echo "DON_STORE_PASSWORD=$STORE_PASSWORD"
+              echo "DON_KEY_ALIAS=$KEY_ALIAS"
+              echo "DON_KEY_PASSWORD=$KEY_PASSWORD"
+            fi
+          } >> local.properties
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build
+        working-directory: Telegram
+        run: |
+          if [ -x ./gradlew ]; then G=./gradlew; else G=gradle; fi
+          $G :TMessagesProj_AppStandalone:assembleAfatStandalone --no-daemon
+
+      - name: Name the apk
+        run: |
+          mkdir -p out
+          cp Telegram/TMessagesProj_AppStandalone/build/outputs/apk/afat/standalone/*.apk \
+             "out/DonGram-${{ matrix.variant }}.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DonGram-${{ matrix.variant }}
+          path: out/*.apk
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: apks
+          merge-multiple: true
+      # Оба apk появятся в разделе Releases: скачать можно прямо с телефона
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: DonGram build ${{ github.run_number }}
+          files: apks/*.apk
